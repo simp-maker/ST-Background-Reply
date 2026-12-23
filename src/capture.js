@@ -30,6 +30,7 @@ import { backend, finalStatus, startJob, removeJob, patchJob, setLeftChatCheck }
 import { describeTarget, isOwnAnnouncement, markExistingMessage, stampDone } from './apply.js';
 import { currentChatKey, isChatOpen, saveState, saveVerified, trackSave } from './chatstate.js';
 import { startPipeline } from './pipeline.js';
+import { currentUserName } from './persona.js';
 import { isReleasedRun } from './scriptrun.js';
 
 let getSettings = () => ({ enabled: true });
@@ -305,6 +306,7 @@ function buildMeta(type, pipeline = false) {
         source: main_api === 'openai' ? oai_settings.chat_completion_source : textgenerationwebui_settings.type,
         chat: chatKey,
         chatName,
+        user: { name: currentUserName() }, // {{user}} at the moment of sending
         speaker: character ? { name: character.name, avatar: character.avatar } : null,
         target: pipeline ? null : describeTarget(type),
         pipeline,

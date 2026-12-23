@@ -19,13 +19,29 @@ import { log, warn } from './utils.js';
 
 /** abort controller of a chat-input run -> run info */
 const runs = new WeakMap();
+/** abort controller of any running script -> promise that settles when the whole script is over */
+const ends = new WeakMap();
+
+export function runEnd(ctrl) {
+    return ctrl ? ends.get(ctrl) : undefined;
+}
 /** runs released from the chat input that are still going */
 const released = new Set();
 
 export function initScriptRuns() {
     const proto = SlashCommandClosure?.prototype;
     if (!proto || typeof proto.execute !== 'function' || proto.execute.__bgrRun) return;
-    const original = proto.execute;
+    const execute = proto.execute;
+    // Remembers the end of the outermost closure (nested closures share its controller).
+    const original = function (...args) {
+        const ctrl = this.abortController;
+        const result = execute.apply(this, args);
+        if (ctrl && !ends.has(ctrl)) {
+            const end = Promise.resolve(result).then(() => { }, () => { }).then(() => { ends.delete(ctrl); });
+            ends.set(ctrl, end);
+        }
+        return result;
+    };
     const patched = function (...args) {
         const ctrl = this.abortController;
         let fromChatInput = false;

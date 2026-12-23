@@ -23,6 +23,7 @@ import {
     removeCard, renderCard, shouldAdoptOrphan, stopPipeline, tryDeliver,
 } from './pipeline.js';
 import { openChat } from './nav.js';
+import { asUser } from './persona.js';
 import { TAB_ID, delay, escapeHtml, log, plainPreview, warn } from './utils.js';
 
 const pageStartedAt = Date.now();
@@ -457,7 +458,7 @@ async function applyFinished(job) {
     if (!isChatReady(key) || !getJob(job.id)) return;
 
     const parsed = parseRaw(job.meta, raw, { partial: false });
-    const result = processResult(job, parsed);
+    const result = asUser(job, () => processResult(job, parsed));
     const hasText = job.meta.type === 'continue' ? !!result.text : !!result.text.trim();
     let loc = findMarker(job.id);
 

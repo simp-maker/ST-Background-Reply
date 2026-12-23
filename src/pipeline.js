@@ -28,6 +28,7 @@ import { parseRaw } from './parse.js';
 import { isChatReady } from './chatstate.js';
 import { flushEphemeralStoppingStrings } from '../../../../power-user.js';
 import { releaseRun } from './scriptrun.js';
+import { isPersonaLoading, restoreUserName, useUserName } from './persona.js';
 import { TAB_ID, abortError, escapeHtml, log, warn } from './utils.js';
 
 /** job id -> { resolve, reject, busy } — SillyTavern's fetch() waiting for this job */
@@ -201,6 +202,7 @@ function freeNow(job, { unlock }) {
     job.suspended = true;
     job.local.detached = true;
     job.freeInput = true;
+    restoreUserName(); // a resumed script reached its next /gen: the user's own persona until that is done
     if (unlock) {
         // The request body is built already: /gen's "stop=" strings must not leak into what the user
         // generates next. (TempResponseLength for "length=" restores itself before sending.)
@@ -266,6 +268,8 @@ export async function tryDeliver(job, { applyBusy = () => false } = {}) {
     if (!isChatReady(job.meta.chat)) return false;
     if (job.suspended && (isGenerating() || applyBusy())) return false;
 
+    if (isPersonaLoading(job)) return false;
+
     waiter.busy = true;
     let raw = job.pipeDone && !job.pipeReadError ? job.pipeRaw : null;
     if (raw === null) {
@@ -295,6 +299,7 @@ export async function tryDeliver(job, { applyBusy = () => false } = {}) {
     if (job.discardResult || (job.stopRequested && !(raw && parseRaw(job.meta, raw, { partial: false }).text.trim()))) {
         waiter.reject(abortError());
     } else {
+        useUserName(job, job.scriptCtrl);
         waiter.resolve(buildResponse(job, raw ?? ''));
     }
     log('/gen result handed back', job.id);

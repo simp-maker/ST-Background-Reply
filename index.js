@@ -11,6 +11,7 @@ import { errorMessage, initController, applyBusy, applyIdle, isNotifiable, onRel
 import { initNav } from './src/nav.js';
 import { initNotify, render as renderDock } from './src/notify.js';
 import { initPanel } from './src/panel.js';
+import { initPersona } from './src/persona.js';
 import { initPipeline } from './src/pipeline.js';
 import { initScriptRuns } from './src/scriptrun.js';
 
@@ -41,6 +42,7 @@ function settings() {
 let resolveReady;
 const ready = new Promise(resolve => { resolveReady = resolve; });
 initChatState();
+initPersona();
 initBackend({ waitMinutes: () => settings().waitMinutes });
 initCapture({ settings, ready, released: (job) => onReleased(job) });
 initPipeline({ freeInput: () => settings().genFreeInput !== false });

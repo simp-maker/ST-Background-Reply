@@ -425,3 +425,15 @@
 .bgr-settings .bgr-sub-option {
     margin-left: 1.4em;
 }
+
+.bgr-settings [hidden] {
+    display: none !important;
+}
+
+.bgr-settings #bgr-recheck,
+.bgr-settings #bgr-update {
+    width: auto;
+    white-space: nowrap;
+    gap: 6px;
+    margin-top: 6px;
+}

@@ -2,7 +2,9 @@
 
 import { extensionTypes } from '../../../../extensions.js';
 import { getCurrentUserHandle } from '../../../../user.js';
-import { backend, detectBackend, readRaw, removeJob, abortJob } from './backend.js';
+import {
+    backend, detectBackend, readRaw, recheckBackend, refreshPluginInfo, removeJob, abortJob, updatePlugin,
+} from './backend.js';
 import { parseRaw } from './parse.js';
 import { allJobs, isFinished, onJobsChanged } from './jobs.js';
 import { chatKeyString } from './apply.js';
@@ -28,7 +30,10 @@ function installPaths() {
         ? `public/scripts/extensions/third-party/${folder}`
         : `data/${handle}/extensions/${folder}`;
     return {
+        folder,
+        isGlobal: type === 'global',
         rel,
+        source: `${rel}/server-plugin/index.mjs`,
         win: `${rel.replaceAll('/', '\\')}\\install-plugin.bat`,
         cmd: `node "${rel}/installer/install.mjs"`,
     };
@@ -91,24 +96,52 @@ export function initPanel({ settings, save }) {
           <div class="bgr-section-title">보관함 <small>(넣을 자리를 못 찾은 답장)</small></div>
           <div id="bgr-inbox" class="bgr-jobs"></div>
 
-          <details class="bgr-install">
+          <details class="bgr-install" id="bgr-install">
             <summary>서버 플러그인 설치 / 재설치 방법</summary>
             <p>서버 플러그인이 있으면 <b>새로고침, 브라우저 종료, 폰 화면 꺼짐</b> 중에도 답장이 계속 생성돼요.
                없으면 이 탭이 열려 있는 동안만 이어서 받아요 (채팅 이동은 가능).</p>
-            <p><b>Windows</b>: SillyTavern 폴더에서 아래 파일을 더블클릭한 뒤 SillyTavern을 재시작하세요.</p>
-            <div class="bgr-copy-row"><code id="bgr-path-win">${escapeHtml(paths.win)}</code><button type="button" class="menu_button bgr-copy" data-target="bgr-path-win" title="복사"><i class="fa-solid fa-copy"></i></button></div>
-            <p><b>Mac / Linux / Termux</b>: SillyTavern 폴더에서 아래 명령을 실행한 뒤 재시작하세요.</p>
-            <div class="bgr-copy-row"><code id="bgr-path-cmd">${escapeHtml(paths.cmd)}</code><button type="button" class="menu_button bgr-copy" data-target="bgr-path-cmd" title="복사"><i class="fa-solid fa-copy"></i></button></div>
-            <p class="bgr-note">설치 스크립트는 플러그인을 <code>plugins/st-bg-reply</code>에 복사하고 <code>config.yaml</code>의 <code>enableServerPlugins</code>를 <code>true</code>로 바꿔요 (바꾸기 전에 백업을 만들어요).
-               SillyTavern 업데이트(git pull / UpdateAndStart)로는 지워지지 않아요. SillyTavern을 새로 설치했거나 폴더를 옮겼다면 같은 파일을 다시 실행하면 돼요.</p>
+            <p class="bgr-warn">지금 접속한 기기가 아니라 <b>SillyTavern이 실행되고 있는 컴퓨터</b>에서 해야 해요.</p>
+            <div class="bgr-row">
+              <span>SillyTavern이 실행되는 곳</span>
+              <select id="bgr-host" class="text_pole">
+                <option value="win">Windows</option>
+                <option value="unix">Mac / Linux / 서버(VPS)</option>
+                <option value="termux">안드로이드 (Termux)</option>
+                <option value="manual">직접 설치 (명령어 없이)</option>
+              </select>
+            </div>
+            <div data-host="win">
+              <p>1. SillyTavern 폴더에서 아래 파일을 찾아 더블클릭하세요.</p>
+              <div class="bgr-copy-row"><code id="bgr-path-win">${escapeHtml(paths.win)}</code><button type="button" class="menu_button bgr-copy" data-target="bgr-path-win" title="복사"><i class="fa-solid fa-copy"></i></button></div>
+              <p>2. SillyTavern 창을 닫고 다시 실행하세요.</p>
+            </div>
+            <div data-host="unix termux">
+              <p>1. 터미널에서 SillyTavern 폴더로 이동하세요. <span data-host="unix">(서버라면 SSH로 접속해서)</span><span data-host="termux">(SillyTavern이 켜져 있으면 Ctrl+C로 먼저 끄세요)</span></p>
+              <div class="bgr-copy-row"><code id="bgr-path-cd">cd ~/SillyTavern</code><button type="button" class="menu_button bgr-copy" data-target="bgr-path-cd" title="복사"><i class="fa-solid fa-copy"></i></button></div>
+              <p>2. 아래 명령을 실행하세요.</p>
+              <div class="bgr-copy-row"><code id="bgr-path-cmd">${escapeHtml(paths.cmd)}</code><button type="button" class="menu_button bgr-copy" data-target="bgr-path-cmd" title="복사"><i class="fa-solid fa-copy"></i></button></div>
+              <p>3. SillyTavern을 재시작하세요.</p>
+            </div>
+            <div data-host="manual">
+              <p>1. SillyTavern 폴더 안의 아래 파일을 복사하세요.</p>
+              <div class="bgr-copy-row"><code id="bgr-path-src">${escapeHtml(paths.source)}</code><button type="button" class="menu_button bgr-copy" data-target="bgr-path-src" title="복사"><i class="fa-solid fa-copy"></i></button></div>
+              <p>2. <code>plugins</code> 폴더 안에 <code>st-bg-reply</code> 폴더를 만들고, 그 안에 붙여 넣으세요. 최종 위치가 아래와 같아야 해요.</p>
+              <div class="bgr-copy-row"><code id="bgr-path-dst">plugins/st-bg-reply/index.mjs</code><button type="button" class="menu_button bgr-copy" data-target="bgr-path-dst" title="복사"><i class="fa-solid fa-copy"></i></button></div>
+              <p>3. SillyTavern 폴더의 <code>config.yaml</code>을 메모장 같은 편집기로 열어, <code>enableServerPlugins: false</code>를 아래처럼 바꾸고 저장하세요.</p>
+              <div class="bgr-copy-row"><code id="bgr-path-cfg">enableServerPlugins: true</code><button type="button" class="menu_button bgr-copy" data-target="bgr-path-cfg" title="복사"><i class="fa-solid fa-copy"></i></button></div>
+              <p>4. SillyTavern을 재시작하세요.</p>
+            </div>
+            <p class="bgr-note">재시작한 뒤 이 화면을 열어 두면 연결을 자동으로 확인해요.
+              <span data-host="win unix termux">설치 스크립트는 플러그인을 <code>plugins/st-bg-reply</code>에 복사하고 <code>config.yaml</code>의 <code>enableServerPlugins</code>를 켜요 (바꾸기 전에 백업).</span>
+              SillyTavern을 업데이트해도 지워지지 않아요. 새로 설치했거나 폴더를 옮겼다면 다시 하면 돼요.</p>
             <div class="bgr-row"><button type="button" class="menu_button" id="bgr-recheck"><i class="fa-solid fa-rotate"></i> 플러그인 다시 확인</button></div>
           </details>
         </div>
       </div>
     </div>`;
 
-    const host = document.getElementById('extensions_settings2') || document.getElementById('extensions_settings');
-    host?.insertAdjacentHTML('beforeend', html);
+    const container = document.getElementById('extensions_settings2') || document.getElementById('extensions_settings');
+    container?.insertAdjacentHTML('beforeend', html);
     root = document.getElementById('bgr-settings');
     if (!root) return;
 
@@ -139,6 +172,30 @@ export function initPanel({ settings, save }) {
         saveSettings();
     });
 
+    const install = root.querySelector('#bgr-install');
+    const host = root.querySelector('#bgr-host');
+    const showHost = () => {
+        for (const el of install.querySelectorAll('[data-host]')) el.hidden = !el.dataset.host.split(' ').includes(host.value);
+    };
+    host.addEventListener('change', showHost);
+    showHost();
+    // Someone is installing or restarting: notice by ourselves when the plugin answers.
+    setInterval(async () => {
+        if (document.hidden) return;
+        if (backend.mode === 'local' && install.open && install.offsetParent) {
+            await recheckBackend(true);
+            if (backend.mode === 'plugin') {
+                toastr.success('서버 플러그인 설치 완료! 이제 새로고침하거나 창을 닫아도 답장이 이어져요.', '백그라운드 답장', { timeOut: 8000 });
+                poll();
+            }
+        } else if (backend.mode === 'plugin' && backend.plugin?.pending) {
+            await refreshPluginInfo();
+            if (!backend.plugin?.pending && backend.plugin?.version === PLUGIN_VERSION_BUNDLED) {
+                toastr.success(`서버 플러그인 업데이트 완료 (v${backend.plugin.version})`, '백그라운드 답장');
+            }
+        }
+    }, 6000);
+
     root.addEventListener('click', async (event) => {
         const copy = event.target.closest('.bgr-copy');
         if (copy) {
@@ -149,6 +206,21 @@ export function initPanel({ settings, save }) {
             } catch {
                 toastr.info(text);
             }
+            return;
+        }
+        const update = event.target.closest('#bgr-update');
+        if (update) {
+            if (update.classList.contains('disabled')) return;
+            update.classList.add('disabled');
+            update.textContent = '업데이트하는 중…';
+            try {
+                await updatePlugin(paths.folder, paths.isGlobal);
+                toastr.success('플러그인 파일을 바꿨어요. SillyTavern을 재시작하면 적용돼요.', '백그라운드 답장', { timeOut: 10000 });
+            } catch (error) {
+                toastr.error(`업데이트하지 못했어요 (${error?.message || error}). 아래 설치 방법대로 다시 설치해 주세요.`, '백그라운드 답장', { timeOut: 10000 });
+                install.open = true;
+            }
+            render();
             return;
         }
         if (event.target.closest('#bgr-recheck')) {
@@ -225,6 +297,15 @@ function jobRow(job, inbox) {
       </div>`;
 }
 
+function updateNotice() {
+    const plugin = backend.plugin;
+    if (plugin.pending) return `<div class="bgr-warn">플러그인 v${escapeHtml(plugin.pending)} 준비됨 — <b>SillyTavern을 재시작하면 적용돼요.</b></div>`;
+    const text = `플러그인 업데이트가 있어요 (v${escapeHtml(plugin.version)} → v${PLUGIN_VERSION_BUNDLED}).`;
+    if (plugin.canUpdate) return `<div class="bgr-warn">${text}<div class="bgr-row"><button type="button" class="menu_button" id="bgr-update"><i class="fa-solid fa-download"></i> 플러그인 업데이트</button></div></div>`;
+    if (/^1\.[01]\./.test(plugin.version)) return `<div class="bgr-warn">${text} 아래 설치 방법대로 한 번만 다시 설치하고 SillyTavern을 재시작해 주세요. 다음부터는 버튼으로 업데이트할 수 있어요.</div>`;
+    return `<div class="bgr-warn">${text} 관리자 계정에서 업데이트할 수 있어요.</div>`;
+}
+
 function render() {
     if (!root) return;
     const note = root.querySelector('#bgr-override-note');
@@ -234,7 +315,7 @@ function render() {
         const outdated = backend.plugin && backend.plugin.version !== PLUGIN_VERSION_BUNDLED;
         status.className = 'bgr-status bgr-ok';
         status.innerHTML = `<i class="fa-solid fa-circle-check"></i> 서버 플러그인 연결됨 (v${escapeHtml(backend.plugin?.version ?? '?')}) — 새로고침/창 닫기에도 답장이 이어져요.`
-            + (outdated ? `<div class="bgr-warn">확장에 들어있는 플러그인은 v${PLUGIN_VERSION_BUNDLED}이에요. <b>업데이트해야 "계속 생성 중"으로 멈추는 문제가 서버에서도 고쳐져요.</b> 아래 설치 방법대로 다시 설치하고 SillyTavern을 재시작해 주세요.</div>` : '')
+            + (outdated ? updateNotice() : '')
             + (backend.pluginError === 'loopback' ? '<div class="bgr-warn">플러그인이 SillyTavern에 내부 연결을 하지 못해 이 탭에서 대신 처리했어요. 콘솔 로그를 확인해 주세요.</div>' : '');
     } else if (backend.mode === 'local') {
         status.className = 'bgr-status bgr-local';

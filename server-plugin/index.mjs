@@ -13,8 +13,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
 import https from 'node:https';
+import { execFile } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 
-export const VERSION = '1.1.0';
+export const VERSION = '1.2.0';
 export const PROTOCOL = 1;
 
 export const info = {
@@ -407,13 +409,71 @@ function sendRaw(job, from, follow, res) {
     fs.createReadStream(file, { start: from }).on('error', () => res.destroy()).pipe(res);
 }
 
+// ---------------------------------------------------------------------------
+// Updating this plugin from the copy that comes with the installed extension
+
+const SELF = fileURLToPath(import.meta.url);
+let pendingVersion = null; // written to disk, active after the next restart
+
+function isAdmin(req) {
+    return !!req.user?.profile?.admin;
+}
+
+/** Only the plugin file inside an installed extension folder can be the source: no URL, no free path. */
+function updateSource(req, folder, isGlobal) {
+    const name = String(folder || '');
+    if (!name || name !== path.basename(name) || name.startsWith('.') || /[\\/:\0]/.test(name)) return null;
+    const base = isGlobal
+        ? path.join(process.cwd(), 'public', 'scripts', 'extensions', 'third-party')
+        : req.user?.directories?.extensions;
+    if (!base) return null;
+    const file = path.join(base, name, 'server-plugin', 'index.mjs');
+    return fs.existsSync(file) && fs.statSync(file).isFile() ? file : null;
+}
+
+function syntaxOk(file) {
+    return new Promise((resolve) => {
+        execFile(process.execPath, ['--check', file], { timeout: 20000 }, (error) => resolve(!error));
+    });
+}
+
+async function updateSelf(req, res) {
+    if (!isAdmin(req)) return res.status(403).json({ error: 'admin' });
+    const source = updateSource(req, req.body?.folder, !!req.body?.global);
+    if (!source) return res.status(404).json({ error: 'source' });
+    const temp = path.join(path.dirname(SELF), `.update-${process.pid}.mjs`);
+    try {
+        const text = fs.readFileSync(source, 'utf8');
+        const version = /^export const VERSION = '([^']+)';/m.exec(text)?.[1];
+        if (!version || !text.includes(`id: '${info.id}'`)) return res.status(400).json({ error: 'invalid' });
+        if (version === VERSION) return res.json({ ok: true, version, restart: false });
+        fs.writeFileSync(temp, text);
+        if (!(await syntaxOk(temp))) return res.status(400).json({ error: 'invalid' });
+        const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15);
+        const backup = path.join(process.cwd(), 'backups', `${info.id}-plugin`, stamp, info.id);
+        fs.mkdirSync(backup, { recursive: true });
+        fs.copyFileSync(SELF, path.join(backup, 'index.mjs'));
+        fs.renameSync(temp, SELF);
+        pendingVersion = version;
+        log(`updated on disk: v${VERSION} -> v${version} (restart SillyTavern to use it)`);
+        return res.json({ ok: true, version, restart: true });
+    } catch (error) {
+        log('update failed', error?.message);
+        return res.status(500).json({ error: 'write', message: String(error?.code || error?.message || error) });
+    } finally {
+        try { fs.rmSync(temp, { force: true }); } catch { /* ignore */ }
+    }
+}
+
 /**
  * @param {import('express').Router} router
  */
 export async function init(router) {
-    router.get('/ping', (_req, res) => {
-        res.json({ ok: true, version: VERSION, protocol: PROTOCOL });
+    router.get('/ping', (req, res) => {
+        res.json({ ok: true, version: VERSION, protocol: PROTOCOL, canUpdate: isAdmin(req), pending: pendingVersion });
     });
+
+    router.post('/update', updateSelf);
 
     router.post('/start', (req, res) => {
         const id = String(req.query?.id || '');

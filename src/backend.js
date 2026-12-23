@@ -65,7 +65,12 @@ async function probePlugin(timeout) {
         const response = await fetchTimeout(`${PLUGIN_BASE}/ping`, { headers: getRequestHeaders(), cache: 'no-cache' }, timeout);
         if (response.ok) {
             const info = await response.json();
-            backend.plugin = { version: String(info.version ?? '?'), protocol: Number(info.protocol ?? 0) };
+            backend.plugin = {
+                version: String(info.version ?? '?'),
+                protocol: Number(info.protocol ?? 0),
+                canUpdate: !!info.canUpdate,       // plugin 1.2+, admin account
+                pending: info.pending ?? null,     // newer version on disk, waiting for a restart
+            };
             if (backend.plugin.protocol !== PLUGIN_PROTOCOL) {
                 backend.pluginError = 'protocol';
                 return 'missing';
@@ -111,6 +116,28 @@ export async function recheckBackend(force = false) {
         log('plugin found, switching to plugin mode');
         emitChange();
     }
+}
+
+/** Asks again for the plugin's version (after a restart). */
+export async function refreshPluginInfo() {
+    const before = JSON.stringify(backend.plugin);
+    const known = backend.plugin;
+    await probePlugin(4000);
+    backend.plugin ??= known; // restarting right now
+    if (JSON.stringify(backend.plugin) !== before) emitChange();
+}
+
+/** One-click update: the plugin replaces its own file with the one in this extension's folder. */
+export async function updatePlugin(folder, isGlobal) {
+    const response = await fetchTimeout(`${PLUGIN_BASE}/update`, {
+        method: 'POST',
+        headers: getRequestHeaders(),
+        body: JSON.stringify({ folder, global: isGlobal }),
+    }, 40000);
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.message || data.error || `HTTP ${response.status}`);
+    await refreshPluginInfo();
+    return data;
 }
 
 // ---------------------------------------------------------------------------
