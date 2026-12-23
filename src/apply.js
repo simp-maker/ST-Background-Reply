@@ -8,8 +8,6 @@
 
 import {
     chat,
-    characters,
-    this_chid,
     addOneMessage,
     updateMessageBlock,
     updateSwipeCounter,
@@ -19,44 +17,16 @@ import {
     cleanUpMessage,
     getThumbnailUrl,
     deleteMessage,
-    saveChatConditional,
     messageFormatting,
 } from '../../../../../script.js';
 import { eventSource, event_types } from '../../../../events.js';
-import { selected_group, groups } from '../../../../group-chats.js';
 import { getRegexedString, regex_placement } from '../../../../extensions/regex/engine.js';
 import { power_user } from '../../../../power-user.js';
 import { getMessageTimeStamp } from '../../../../RossAscends-mods.js';
-import { MARK, hash } from './utils.js';
+import { DONE_MARK, MARK, hash } from './utils.js';
+import { chatKeyString, currentChatKey, isChatOpen, isChatReady, sameChat, saveVerified } from './chatstate.js';
 
-// ---------------------------------------------------------------------------
-// Chat identity
-
-export function currentChatKey() {
-    if (selected_group) {
-        const group = groups.find(x => String(x.id) === String(selected_group));
-        if (!group) return null;
-        return { kind: 'group', groupId: String(group.id), chatId: String(group.chat_id) };
-    }
-    if (this_chid !== undefined && this_chid !== null && characters[this_chid]) {
-        const character = characters[this_chid];
-        return { kind: 'char', avatar: character.avatar, chatId: String(character.chat) };
-    }
-    return null;
-}
-
-export function sameChat(a, b) {
-    if (!a || !b || a.kind !== b.kind || String(a.chatId) !== String(b.chatId)) return false;
-    return a.kind === 'group' ? String(a.groupId) === String(b.groupId) : a.avatar === b.avatar;
-}
-
-export function chatKeyString(key) {
-    return key ? `${key.kind}|${key.kind === 'group' ? key.groupId : key.avatar}|${key.chatId}` : '';
-}
-
-export function isChatOpen(key) {
-    return sameChat(currentChatKey(), key);
-}
+export { chatKeyString, currentChatKey, isChatOpen, isChatReady, sameChat };
 
 // ---------------------------------------------------------------------------
 // Fingerprints (used to find where a reply belongs when no marker exists)
@@ -106,7 +76,7 @@ export function describeTarget(type) {
 // Markers
 
 function setMarker(msg, swipe, jobId) {
-    const mark = { id: jobId };
+    const mark = { id: jobId, at: Date.now() };
     if (Array.isArray(msg.swipe_info) && msg.swipe_info[swipe]) {
         msg.swipe_info[swipe].extra ??= {};
         msg.swipe_info[swipe].extra[MARK] = mark;
@@ -139,6 +109,42 @@ export function findMarker(jobId) {
         if (msg.extra?.[MARK]?.id === jobId) return { index: i, swipe: Number(msg.swipe_id ?? 0) };
     }
     return null;
+}
+
+/** All placeholders in the open chat: [{ id, at, index, swipe }] */
+export function listMarkers() {
+    const found = new Map();
+    chat.forEach((msg, index) => {
+        if (Array.isArray(msg?.swipe_info)) {
+            msg.swipe_info.forEach((info, swipe) => {
+                const mark = info?.extra?.[MARK];
+                if (mark?.id) found.set(mark.id, { ...mark, index, swipe });
+            });
+        }
+        const mark = msg?.extra?.[MARK];
+        if (mark?.id && !found.has(mark.id)) found.set(mark.id, { ...mark, index, swipe: Number(msg.swipe_id ?? 0) });
+    });
+    return [...found.values()];
+}
+
+/** Remembers in the message itself that this reply has been written (saved along with the chat). */
+export function stampDone(index, jobId, swipe = null) {
+    const msg = chat[index];
+    if (!msg || msg.is_user) return;
+    const slot = swipe ?? Number(msg.swipe_id ?? 0);
+    if (Array.isArray(msg.swipe_info) && msg.swipe_info[slot]) {
+        msg.swipe_info[slot].extra ??= {};
+        msg.swipe_info[slot].extra[DONE_MARK] = jobId;
+    }
+    if (Number(msg.swipe_id ?? 0) === slot) {
+        msg.extra ??= {};
+        msg.extra[DONE_MARK] = jobId;
+    }
+}
+
+export function isStamped(jobId) {
+    return chat.some(msg => msg?.extra?.[DONE_MARK] === jobId
+        || (Array.isArray(msg?.swipe_info) && msg.swipe_info.some(info => info?.extra?.[DONE_MARK] === jobId)));
 }
 
 export function markerIdsInChat() {
@@ -256,7 +262,9 @@ function addSwipePlaceholder(job, index, { activate, preferSlot = null }) {
 /** ST's own partial copy of this reply (saved without our marker): its text is the start of ours. */
 function isPartialOf(msg, text) {
     const partial = String(msg?.mes ?? '').trim();
-    return !!text && partial.length > 0 && partial !== '...' && String(text).startsWith(partial);
+    // ST's own empty "..." message (it was left before the first word came)
+    if (partial === '...' || partial === '') return !msg?.extra?.[MARK] && !msg?.extra?.media?.length;
+    return !!text && String(text).startsWith(partial);
 }
 
 function adoptActiveSwipe(index, jobId) {
@@ -295,6 +303,13 @@ export function placeJob(job, text = '') {
     if (isReplyMessage(next) && isPartialOf(next, text)) return adoptActiveSwipe(at + 1, job.id);
     if (isReplyMessage(next)) return addSwipePlaceholder(job, at + 1, { activate: false });
     return appendPlaceholder(job); // the conversation went on: add it at the end
+}
+
+/** The reply would go next to an answer that is already there (as another swipe). */
+export function hasOtherReply(job) {
+    if (job.meta.type === 'swipe' || job.meta.type === 'continue') return false;
+    const at = locate(job);
+    return at !== -2 && isReplyMessage(chat[at + 1]);
 }
 
 /** True if the open chat already contains this reply (e.g. SillyTavern saved it before a reload). */
@@ -341,7 +356,7 @@ export function removeLiveBadge(index) {
 
 /**
  * Writes the final reply into the marked message / swipe and saves the chat.
- * @returns {Promise<{index:number, swipe:number}|null>}
+ * @returns {Promise<{index:number, swipe:number, saved:boolean}|null>}
  */
 export async function fillJob(job, loc, { text, reasoning }) {
     const msg = chat[loc.index];
@@ -375,6 +390,7 @@ export async function fillJob(job, loc, { text, reasoning }) {
         model: job.meta.model,
         reasoning: reasoning || '',
         reasoning_duration: null,
+        [DONE_MARK]: job.id,
     };
 
     clearMarker(msg, job.id);
@@ -387,27 +403,46 @@ export async function fillJob(job, loc, { text, reasoning }) {
     msg.swipes[slot] = finalText;
 
     const isActive = Number(msg.swipe_id ?? 0) === slot;
+    removeLiveBadge(loc.index);
     if (isActive) {
         msg.mes = finalText;
         msg.extra = { ...(msg.extra || {}), ...extraPatch };
         delete msg.extra[MARK];
         msg.gen_started = info.gen_started;
         msg.gen_finished = finished;
-        removeLiveBadge(loc.index);
-        // Lets other extensions (and ST's reasoning auto-parse) react like for a normal reply.
-        await eventSource.emit(event_types.MESSAGE_RECEIVED, loc.index, job.meta.type);
-        if (chat[loc.index] === msg) {
-            syncMesToSwipe(loc.index);
-            updateMessageBlock(loc.index, msg);
-            await updateSwipeCounter(loc.index);
-            await eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, loc.index, job.meta.type);
-        }
-    } else {
-        removeLiveBadge(loc.index);
-        await updateSwipeCounter(loc.index);
+        updateMessageBlock(loc.index, msg);
     }
-    await saveChatConditional();
-    return { index: chat.indexOf(msg), swipe: slot };
+    await updateSwipeCounter(loc.index);
+
+    // Save first. Other extensions reacting to the reply (translation, summaries, …) can take long,
+    // and the user may leave the chat meanwhile.
+    const saved = await saveVerified(job.meta.chat);
+    if (isActive) announce(job, msg).catch(error => console.warn('[BgReply] reply event failed', error));
+    return { index: chat.indexOf(msg), swipe: slot, saved };
+}
+
+let announced = null;
+/** One-shot: is this MESSAGE_RECEIVED event the one announce() just sent? */
+export function isOwnAnnouncement(index) {
+    if (!announced || chat[index] !== announced) return false;
+    announced = null;
+    return true;
+}
+
+/** Lets other extensions (and ST's reasoning auto-parse) react like for a normal reply. */
+async function announce(job, msg) {
+    const here = () => (isChatReady(job.meta.chat) ? chat.indexOf(msg) : -1);
+    let index = here();
+    if (index < 0) return;
+    announced = msg;
+    await eventSource.emit(event_types.MESSAGE_RECEIVED, index, job.meta.type);
+    index = here();
+    if (index < 0) return;
+    syncMesToSwipe(index);
+    updateMessageBlock(index, msg);
+    await updateSwipeCounter(index);
+    await eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, index, job.meta.type);
+    if (here() >= 0) await saveVerified(job.meta.chat, 15000);
 }
 
 /** Removes a placeholder that never got any text. Keeps ST's own partial text if there is some. */
@@ -423,9 +458,10 @@ export async function discardPlaceholder(job, loc) {
         } else {
             await deleteMessage(loc.index, undefined, false);
         }
+        await saveVerified(job.meta?.chat ?? currentChatKey(), 15000);
         return;
     }
-    await saveChatConditional();
+    await saveVerified(job.meta?.chat ?? currentChatKey(), 15000);
 }
 
 // ---------------------------------------------------------------------------
@@ -475,7 +511,36 @@ export function showLive(job, loc, rawText, onStop) {
         if (anchor) anchor.after(badge);
         else element.querySelector('.mes_block')?.append(badge);
     }
+    badge.querySelector('.bgr-live-text').textContent = `백그라운드에서 답장 생성 중 · ${elapsed(job)}`;
     alignWithText(badge, element.querySelector('.mes_text'));
+}
+
+function elapsed(job) {
+    const seconds = Math.max(0, Math.round((Date.now() - (job.meta.createdAt || job.createdAt)) / 1000));
+    return seconds < 60 ? `${seconds}초` : `${Math.floor(seconds / 60)}분 ${seconds % 60}초`;
+}
+
+/** Removes live badges of jobs that are not being generated any more. */
+export function removeStaleBadges(isLive) {
+    for (const badge of document.querySelectorAll('#chat .bgr-live')) {
+        if (isLive(badge.dataset.job)) continue;
+        badge.closest('.mes')?.classList.remove('bgr-generating');
+        badge.remove();
+    }
+}
+
+/** Adds a kept reply to the end of the open chat. */
+export async function appendReply(job, text) {
+    const now = getMessageTimeStamp();
+    const msg = newPlaceholderMessage(job);
+    msg.mes = text;
+    msg.swipes = [text];
+    msg.gen_finished = msg.swipe_info[0].gen_finished = new Date(job.finishedAt || Date.now());
+    msg.send_date = msg.swipe_info[0].send_date = now;
+    chat.push(msg);
+    stampDone(chat.length - 1, job.id);
+    addOneMessage(msg);
+    return await saveVerified(job.meta.chat);
 }
 
 /**

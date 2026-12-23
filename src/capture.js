@@ -17,15 +17,18 @@ import {
     isGenerating,
     getGeneratingModel,
     getGeneratingApi,
+    stopGeneration,
+    streamingProcessor,
 } from '../../../../../script.js';
 import { eventSource, event_types } from '../../../../events.js';
 import { selected_group, groups } from '../../../../group-chats.js';
 import { oai_settings } from '../../../../openai.js';
 import { textgenerationwebui_settings } from '../../../../textgen-settings.js';
-import { GEN_URLS, SUPPORTED_TYPES, TAB_ID, uid, log, warn } from './utils.js';
-import { createJob, forgetJob } from './jobs.js';
-import { startJob, removeJob, patchJob } from './backend.js';
-import { currentChatKey, describeTarget, markExistingMessage } from './apply.js';
+import { GEN_URLS, SUPPORTED_TYPES, TAB_ID, delay, uid, log, warn } from './utils.js';
+import { createJob, emitChange, forgetJob, getJob, isFinished } from './jobs.js';
+import { backend, finalStatus, startJob, removeJob, patchJob, setLeftChatCheck } from './backend.js';
+import { describeTarget, isOwnAnnouncement, markExistingMessage, stampDone } from './apply.js';
+import { currentChatKey, isChatOpen, saveState, saveVerified, trackSave } from './chatstate.js';
 import { startPipeline } from './pipeline.js';
 import { isReleasedRun } from './scriptrun.js';
 
@@ -44,8 +47,7 @@ let overrideWarned = false;
 let armed = null;
 let active = null;
 
-/** Chat saves seen through fetch (used to wait for ST's own save before switching chats). */
-export const saveState = { seq: 0, pending: 0 };
+export { saveState };
 const SAVE_URLS = new Set(['/api/chats/save', '/api/chats/group/save']);
 
 export function getActiveJob() {
@@ -71,6 +73,8 @@ export function initCapture({ settings, ready, released }) {
     backendReady = ready;
     onReleased = released;
     installFetchWrapper();
+    setLeftChatCheck(checkLeftChat);
+    setInterval(() => { if (active) checkLeftChat(active); }, 200);
     let tries = 0;
     const timer = setInterval(() => {
         if (wrapGenCommand() || ++tries > 60) clearInterval(timer);
@@ -144,15 +148,18 @@ export function initCapture({ settings, ready, released }) {
 
     // First listener, so the marker is set before anything else (and before ST saves the chat).
     eventSource.makeFirst(event_types.MESSAGE_RECEIVED, (index, type) => {
-        if (!['first_message', 'command', 'extension'].includes(type)) {
-            // a generated reply: ST saves the chat right after this event
-            expectSaveAfter = saveState.seq;
-            expectSaveUntil = Date.now() + 2500;
-        }
+        if (['first_message', 'command', 'extension'].includes(type)) return; // not a generated reply
+        // ST saves the chat right after this event
+        expectSaveAfter = saveState.seq;
+        expectSaveUntil = Date.now() + 2500;
+        // our own event for a background reply says nothing about the one ST is reading right now
+        if (isOwnAnnouncement(Number(index))) return;
         const job = active;
         if (!job || type === 'impersonate') return;
         if (stFinishedNormally(job)) {
-            consumed(job);
+            // Saved together with the message: tells that this reply is really in the chat file.
+            stampDone(Number(index), job.id);
+            consumed(job, true);
             return;
         }
         // ST stopped reading before the end: this is its partial message. Mark it so the full
@@ -165,9 +172,8 @@ export function initCapture({ settings, ready, released }) {
         const job = active;
         if (!job) return;
         setTimeout(() => {
-            if (active !== job) return;
-            if (stFinishedNormally(job)) consumed(job);
-            else release(job);
+            // (this event also comes from other generations, e.g. a summary running next to the reply)
+            if (active === job && !isGenerating()) settleActive(false);
         }, 1500);
     });
 }
@@ -176,7 +182,7 @@ export function initCapture({ settings, ready, released }) {
 export function settleActive(isGeneratingNow) {
     const job = active;
     if (!job || isGeneratingNow) return;
-    if (stFinishedNormally(job)) consumed(job);
+    if (stFinishedNormally(job) && job.stEof) consumed(job, false);
     else release(job);
 }
 
@@ -189,11 +195,74 @@ function stFinishedNormally(job) {
     return !job.detachRequested && !job.stFailed && !job.stSignal?.aborted;
 }
 
-function consumed(job) {
+/**
+ * SillyTavern has the reply. The stored copy is only deleted once the chat is saved with it: until
+ * then a closed page or a failed save would lose the reply.
+ * @param {boolean} inChat ST put it into the chat (otherwise: an error or an empty reply)
+ */
+function consumed(job, inChat) {
     active = null;
     job.attached = false;
+    if (!inChat) {
+        log('finished without a message', job.id);
+        removeJob(job).catch(() => { });
+        return;
+    }
+    job.confirming = true;
+    const seq = saveState.seq;
     log('reply delivered normally', job.id);
-    removeJob(job).catch(() => { });
+    (async () => {
+        const until = Date.now() + 25000;
+        while (saveState.okSeq <= seq && Date.now() < until) await delay(150);
+        let saved = saveState.okSeq > seq;
+        if (!saved && isChatOpen(job.meta.chat)) saved = await saveVerified(job.meta.chat, 20000);
+        if (saved && backend.mode === 'plugin' && (await finalStatus(job)) === 'error') {
+            toastr.warning('AI 서버와의 연결이 끊겨서 답장 일부만 받았을 수 있어요.', `${job.meta.speaker?.name ?? ''}의 답장`, { timeOut: 8000 });
+        }
+        job.confirming = false;
+        if (saved) await removeJob(job);
+        else {
+            // Keep the stored copy: it is put back if the chat turns out not to have it.
+            job.local.detached = true;
+            await patchJob(job, { detached: true });
+            if (!isFinished(job) && job.stEof) {
+                job.status = 'done';
+                job.finishedAt = job.finishedSeenAt = Date.now();
+            }
+            emitChange();
+        }
+    })().catch(error => {
+        job.confirming = false;
+        warn('confirming failed', error);
+    });
+}
+
+/**
+ * The open chat changed while SillyTavern is still reading a reply for the previous one (some
+ * extensions switch chats directly). ST would write the reply into the wrong chat: stop it and let
+ * the reply continue in the background.
+ * @returns {boolean} true if that was the case
+ */
+function checkLeftChat(job) {
+    if (job !== active || !job.attached || job.detachRequested) return false;
+    if (isChatOpen(job.meta.chat)) return false;
+    log('chat was switched while generating, detaching', job.id);
+    job.detachRequested = true;
+    const processor = streamingProcessor;
+    if (processor) {
+        // Its message index belongs to the old chat: it must not touch the chat any more.
+        const release = () => { try { processor.markUIGenStopped(); } catch { /* ignore */ } };
+        processor.onProgressStreaming = async () => { };
+        processor.finalizeIntermediaryMessage = async () => release();
+        processor.onFinishStreaming = async () => release();
+        processor.onErrorStreaming = () => {
+            processor.isStopped = true;
+            release();
+        };
+    }
+    stopGeneration();
+    release(job);
+    return true;
 }
 
 function release(job) {
@@ -288,13 +357,7 @@ function installFetchWrapper() {
         } catch { /* ignore */ }
 
         if (SAVE_URLS.has(path)) {
-            saveState.seq++;
-            saveState.pending++;
-            try {
-                return await previous.call(window, input, init);
-            } finally {
-                saveState.pending--;
-            }
+            return await trackSave(() => previous.call(window, input, init));
         }
 
         if (!GEN_URLS.has(path) || !init || typeof init.body !== 'string' || !init.body.includes('"__bgr":"')) {
@@ -322,6 +385,12 @@ function installFetchWrapper() {
                 throw error;
             }
         }
+        if (active && active !== job) {
+            // ST went on to another request without a message for the previous one (tool call, …)
+            const previous = active;
+            if (stFinishedNormally(previous)) consumed(previous, false);
+            else settleActive(false);
+        }
         job.attached = true;
         job.stSignal = cleanInit.signal ?? null;
         active = job;
@@ -331,7 +400,8 @@ function installFetchWrapper() {
             if (error?.name !== 'AbortError') {
                 warn('background start failed', error);
                 if (active === job) active = null;
-                forgetJob(job.id);
+                if (getJob(job.id) && job.via === 'plugin') removeJob(job).catch(() => { }); // ST shows the error
+                else forgetJob(job.id);
             }
             throw error;
         }

@@ -14,7 +14,7 @@ import path from 'node:path';
 import http from 'node:http';
 import https from 'node:https';
 
-export const VERSION = '1.0.0';
+export const VERSION = '1.1.0';
 export const PROTOCOL = 1;
 
 export const info = {
@@ -28,11 +28,15 @@ const ALLOWED_TARGETS = new Set([
     '/api/backends/text-completions/generate',
 ]);
 const ID_RE = /^[A-Za-z0-9_-]{6,64}$/;
-const KEEP_MS = 7 * 24 * 60 * 60 * 1000;      // finished jobs are deleted after 7 days
+const KEEP_MS = 30 * 24 * 60 * 60 * 1000;     // finished jobs are deleted after 30 days
 const MEMORY_KEEP_MS = 2 * 60 * 1000;          // raw bytes stay in memory 2 min after finishing
 const MAX_RAW_BYTES = 64 * 1024 * 1024;        // safety cap per job
 const CLAIM_MS = 60 * 1000;
 const JOB_DIR_NAME = 'bg-reply-jobs';
+// A request whose AI connection died silently never ends by itself (SillyTavern keeps the response open).
+const FIRST_BYTE_MS = 10 * 60 * 1000;          // no answer at all from the AI API
+const IDLE_MS = 3 * 60 * 1000;                 // the reply had started but nothing came for this long
+const AFTER_END_MS = 5 * 1000;                 // the stream said it is complete but was not closed
 
 /** @type {Map<string, any>} key = `${dir}|${id}` */
 const active = new Map();
@@ -59,6 +63,7 @@ function publicInfo(job) {
         error: job.error ?? null,
         bytes: job.bytes ?? 0,
         delivered: !!job.delivered,
+        clientOpen: !!job.clientOpen || !!job.followers?.size,
         createdAt: job.createdAt,
         updatedAt: job.updatedAt,
         finishedAt: job.finishedAt ?? null,
@@ -67,11 +72,18 @@ function publicInfo(job) {
     };
 }
 
+/** Write + rename, so a crash can't leave a half-written file (the reply would be unreadable). */
+function writeJson(file, object) {
+    const temp = `${file}.tmp`;
+    fs.writeFileSync(temp, JSON.stringify(object));
+    fs.renameSync(temp, file);
+}
+
 function persist(job) {
     if (job.removed) return;
     try {
         job.updatedAt = Date.now();
-        fs.writeFileSync(jsonPath(job.dir, job.id), JSON.stringify(publicInfo(job)));
+        writeJson(jsonPath(job.dir, job.id), publicInfo(job));
     } catch (error) {
         log('persist failed', job.id, error?.message);
     }
@@ -132,6 +144,7 @@ function pickHeaders(req, length) {
 function finish(job, status, error = null) {
     if (job.finished) return;
     job.finished = true;
+    clearInterval(job.watchdog);
     job.status = status;
     if (error) job.error = String(error).slice(0, 4000);
     job.finishedAt = Date.now();
@@ -156,6 +169,32 @@ function finish(job, status, error = null) {
         done();
     }
 }
+
+/** Ends jobs that would otherwise look like they are being generated forever. */
+function startWatchdog(job) {
+    job.lastDataAt = Date.now();
+    job.watchdog = setInterval(() => {
+        if (job.finished || job.removed) {
+            clearInterval(job.watchdog);
+            return;
+        }
+        const quiet = Date.now() - job.lastDataAt;
+        if (job.sawEnd && quiet > AFTER_END_MS) {
+            finish(job, 'done');
+        } else if (quiet > (job.bytes > 0 ? IDLE_MS : job.firstByteMs)) {
+            log('no data, giving up', job.id);
+            finish(job, 'error', job.bytes > 0 ? 'bgr:stalled' : 'bgr:no-answer');
+        } else {
+            return;
+        }
+        upReq_destroy(job);
+        closeClient(job);
+    }, 2000);
+    job.watchdog.unref?.();
+}
+
+// Last event of a stream, or an error event (the API does not always close the connection after those).
+const END_RE = /data: ?\[DONE\]|"type": ?"message_stop"|^event: ?error|data: ?\{ ?"(error|type": ?"error)"/m;
 
 function startUpstream(req, job, payload) {
     const hosts = loopbackHosts(req);
@@ -234,6 +273,12 @@ function onUpstreamResponse(job, upRes) {
     upRes.on('data', (chunk) => {
         if (!ok && errorChunks.length < 64) errorChunks.push(chunk);
         job.bytes += chunk.length;
+        job.lastDataAt = Date.now();
+        if (job.stream) {
+            const recent = (job.tail || '') + chunk.toString('latin1');
+            if (END_RE.test(recent)) job.sawEnd = true;
+            job.tail = recent.slice(-60);
+        }
         if (job.chunks) job.chunks.push(chunk);
         job.rawStream?.write(chunk);
         if (job.clientOpen) {
@@ -309,8 +354,9 @@ function listJobs(dir) {
             stored.status = 'interrupted';
             stored.finishedAt = stored.finishedAt || now;
             stored.error = stored.error || 'SillyTavern server restarted while the reply was being generated.';
-            try { fs.writeFileSync(jsonPath(dir, id), JSON.stringify(stored)); } catch { /* ignore */ }
+            try { writeJson(jsonPath(dir, id), stored); } catch { /* ignore */ }
         }
+        stored.clientOpen = false;
         const age = now - (stored.finishedAt || stored.createdAt || now);
         if (age > KEEP_MS) {
             deleteFiles(dir, id);
@@ -328,10 +374,13 @@ function sendRaw(job, from, follow, res) {
     res.setHeader('x-accel-buffering', 'no');
     res.setHeader('x-bgr-status', job.status);
     res.setHeader('x-bgr-bytes', String(job.bytes || 0));
+    if (job.httpStatus) res.setHeader('x-bgr-http', String(job.httpStatus));
+    if (job.contentType) res.setHeader('x-bgr-type', job.contentType);
 
     if (job.inMemory !== false && job.chunks) {
         const all = Buffer.concat(job.chunks);
         res.statusCode = 200;
+        res.flushHeaders?.();
         if (from < all.length) res.write(all.subarray(from));
         if (follow && !job.finished) {
             res.flush?.();
@@ -355,7 +404,7 @@ function sendRaw(job, from, follow, res) {
         res.end();
         return;
     }
-    fs.createReadStream(file, { start: from }).pipe(res);
+    fs.createReadStream(file, { start: from }).on('error', () => res.destroy()).pipe(res);
 }
 
 /**
@@ -400,7 +449,9 @@ export async function init(router) {
             delivered: false,
             finished: false,
             inMemory: true,
+            stream: !!body.stream,
             rawStream: fs.createWriteStream(rawPath(dir, id), { flags: 'w' }),
+            firstByteMs: Math.min(60, Math.max(1, Number(meta?.waitMinutes) || FIRST_BYTE_MS / 60000)) * 60000,
         };
         job.rawStream.on('error', (error) => log('raw write failed', id, error?.message));
         active.set(`${dir}|${id}`, job);
@@ -411,12 +462,13 @@ export async function init(router) {
             if (!res.writableFinished) job.clientOpen = false;
         });
 
+        startWatchdog(job);
         startUpstream(req, job, payload);
     });
 
     router.get('/jobs', (req, res) => {
         try {
-            res.json({ version: VERSION, protocol: PROTOCOL, jobs: listJobs(jobDir(req)) });
+            res.json({ version: VERSION, protocol: PROTOCOL, now: Date.now(), jobs: listJobs(jobDir(req)) });
         } catch (error) {
             res.status(500).send(String(error?.message || error));
         }
@@ -443,7 +495,7 @@ export async function init(router) {
             job.local = { ...(job.local || {}), ...patch };
         }
         if (job.inMemory === false) {
-            try { fs.writeFileSync(jsonPath(dir, id), JSON.stringify(publicInfo(job))); } catch { /* ignore */ }
+            try { writeJson(jsonPath(dir, id), publicInfo(job)); } catch { /* ignore */ }
         } else {
             persist(job);
         }
@@ -463,7 +515,7 @@ export async function init(router) {
         }
         job.local = { ...(job.local || {}), claim: { owner, at: Date.now() } };
         if (job.inMemory === false) {
-            try { fs.writeFileSync(jsonPath(dir, id), JSON.stringify(publicInfo(job))); } catch { /* ignore */ }
+            try { writeJson(jsonPath(dir, id), publicInfo(job)); } catch { /* ignore */ }
         } else {
             persist(job);
         }
@@ -497,6 +549,7 @@ export async function init(router) {
                 closeClient(job);
             }
             job.finished = true;
+            clearInterval(job.watchdog);
             for (const follower of job.followers) {
                 try { follower.end(); } catch { /* ignore */ }
             }
@@ -518,7 +571,10 @@ export async function exit() {
             job.status = 'interrupted';
             job.error = 'SillyTavern server stopped while the reply was being generated.';
             job.finishedAt = Date.now();
-            try { fs.writeFileSync(jsonPath(job.dir, job.id), JSON.stringify(publicInfo(job))); } catch { /* ignore */ }
+            clearInterval(job.watchdog);
+            // the write stream may not get to flush before the process ends
+            try { if (job.chunks) fs.writeFileSync(rawPath(job.dir, job.id), Buffer.concat(job.chunks)); } catch { /* ignore */ }
+            try { writeJson(jsonPath(job.dir, job.id), publicInfo(job)); } catch { /* ignore */ }
             upReq_destroy(job);
         }
     }

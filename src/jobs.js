@@ -5,6 +5,8 @@ import { FINISHED, TAB_ID } from './utils.js';
 /** @type {Map<string, any>} */
 const jobs = new Map();
 const listeners = new Set();
+/** Jobs this page is done with; the server may still list them for a moment (or until the removal gets through). */
+const gone = new Map();
 let changeQueued = false;
 
 export function onJobsChanged(fn) {
@@ -58,7 +60,9 @@ function runtime() {
         handling: null,
         notified: false,
         preview: '',
-        seenAt: 0,
+        confirming: false,      // ST delivered it, we wait until the chat is saved
+        finishedSeenAt: null,   // when this page learned that it is finished
+        progressAt: Date.now(), // last time new data was seen
     };
 }
 
@@ -86,16 +90,20 @@ export function createJob(meta) {
 
 /** Adds or updates a job from a plugin / storage record. Returns the job. */
 export function upsertFromInfo(info) {
+    if (gone.has(info.id)) return null;
     let job = jobs.get(info.id);
     if (!job) {
         if (!info.meta) return null;
-        job = { ...info, ownerTab: info.meta?.ownerTab ?? null, ...runtime() };
+        job = { ...info, local: info.local ?? {}, ownerTab: info.meta?.ownerTab ?? null, ...runtime() };
+        if (isFinished(job)) job.finishedSeenAt = Date.now();
+        applyRename(job);
         jobs.set(job.id, job);
         emitChange();
         return job;
     }
     let changed = false;
-    for (const key of ['status', 'httpStatus', 'error', 'bytes', 'delivered', 'finishedAt', 'updatedAt']) {
+    if ((info.bytes ?? 0) > (job.bytes ?? 0)) job.progressAt = Date.now();
+    for (const key of ['status', 'httpStatus', 'error', 'bytes', 'delivered', 'clientOpen', 'finishedAt', 'updatedAt']) {
         if (info[key] !== undefined && job[key] !== info[key]) {
             // never move a job back from finished to running
             if (key === 'status' && isFinished(job) && !FINISHED.has(info.status)) continue;
@@ -105,10 +113,41 @@ export function upsertFromInfo(info) {
     }
     if (info.local && JSON.stringify(info.local) !== JSON.stringify(job.local)) {
         job.local = { ...job.local, ...info.local };
+        applyRename(job);
         changed = true;
     }
+    if (isFinished(job)) job.finishedSeenAt ??= Date.now();
     if (changed) emitChange();
     return job;
+}
+
+/** The chat file or character was renamed while the reply was on its way (local.rename wins over meta). */
+export function applyRename(job) {
+    const rename = job.local?.rename;
+    if (!rename || !job.meta?.chat) return;
+    if (rename.chatId) job.meta.chat.chatId = rename.chatId;
+    if (rename.avatar) {
+        const old = job.meta.chat.avatar;
+        if (job.meta.chat.kind === 'char') job.meta.chat.avatar = rename.avatar;
+        if (job.meta.speaker && (job.meta.chat.kind === 'char' || job.meta.speaker.avatar === old)) job.meta.speaker.avatar = rename.avatar;
+    }
+}
+
+/** This page finished with the job: ignore it even if a poll still lists it. */
+export function buryJob(id) {
+    gone.set(id, 0);
+    forgetJob(id);
+}
+
+export function isBuried(id) {
+    return gone.has(id);
+}
+
+/** @returns {boolean} true if the removal of a buried job should be sent (again) now */
+export function shouldResendRemoval(id) {
+    if (!gone.has(id) || Date.now() - gone.get(id) < 8000) return false;
+    gone.set(id, Date.now());
+    return true;
 }
 
 export function forgetJob(id) {

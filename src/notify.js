@@ -6,6 +6,7 @@ import { chatKeyString } from './apply.js';
 import { escapeHtml } from './utils.js';
 
 let getSettings = () => ({});
+let describe = (job) => job.error || '';
 let isNotifiable = (_job) => false;
 let onOpen = async (_key) => { };
 let onDismiss = async (_jobs) => { };
@@ -13,7 +14,8 @@ let dock = null;
 const TITLE_RE = /^\(\d+\)\s/;
 const lastCounts = new Map();
 
-export function initNotify({ settings, notifiable, open, dismiss }) {
+export function initNotify({ settings, notifiable, open, dismiss, errorText }) {
+    describe = errorText ?? describe;
     getSettings = settings;
     isNotifiable = notifiable;
     onOpen = open;
@@ -70,7 +72,7 @@ export function collectEntries() {
         }
         entry.jobs.push(job);
         if (isReceived(job)) {
-            if (job.preview || job.status === 'done') entry.finished++;
+            if (job.preview || (job.status === 'done' && !job.empty)) entry.finished++;
             else entry.failed++;
         } else {
             entry.running++;
@@ -145,7 +147,7 @@ export function render() {
         let text;
         if (entry.finished > 0 && entry.latest.preview) text = entry.latest.preview;
         else if (entry.running > 0) text = meta.pipeline ? '/gen 결과를 받는 중… (돌아가면 이어서 진행해요)' : '답장을 쓰는 중…';
-        else if (entry.failed > 0) text = entry.latest.error ? `생성 실패: ${entry.latest.error}` : '생성 실패';
+        else if (entry.failed > 0) text = `생성 실패: ${describe(entry.latest)}`;
         else text = '새 답장';
         bubble.querySelector('.bgr-tip-name').textContent = name;
         bubble.querySelector('.bgr-tip-text').textContent = text;

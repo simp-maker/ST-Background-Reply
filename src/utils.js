@@ -5,8 +5,9 @@ export const SETTINGS_KEY = 'bgReply';
 export const PLUGIN_ID = 'st-bg-reply';
 export const PLUGIN_BASE = `/api/plugins/${PLUGIN_ID}`;
 export const PLUGIN_PROTOCOL = 1;
-export const PLUGIN_VERSION_BUNDLED = '1.0.0';
-export const MARK = 'bg_reply';
+export const PLUGIN_VERSION_BUNDLED = '1.1.0';
+export const MARK = 'bg_reply';           // extra key: a reply is still to be written here
+export const DONE_MARK = 'bg_reply_done'; // extra key: this reply (job id) has been written here
 export const LOG_PREFIX = '[BgReply]';
 
 /** Generation endpoints we know how to run in the background. */
@@ -64,6 +65,24 @@ export function hash(str, seed = 0) {
 
 export function delay(ms) {
     return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+/** fetch that can't hang forever (a phone waking up can leave requests that never settle). */
+export async function fetchTimeout(url, init = {}, ms = 15000) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), ms);
+    try {
+        const response = await baseFetch(url, { ...init, signal: ctrl.signal });
+        // the body has to arrive within the same limit
+        const body = await response.arrayBuffer();
+        return new Response([204, 205, 304].includes(response.status) ? null : body, {
+            status: response.status,
+            statusText: response.statusText,
+            headers: response.headers,
+        });
+    } finally {
+        clearTimeout(timer);
+    }
 }
 
 export async function waitFor(condition, timeout = 15000, step = 50) {

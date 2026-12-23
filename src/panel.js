@@ -2,15 +2,14 @@
 
 import { extensionTypes } from '../../../../extensions.js';
 import { getCurrentUserHandle } from '../../../../user.js';
-import { chat, saveChatConditional, addOneMessage, characters, this_chid } from '../../../../../script.js';
-import { backend, detectBackend, removeJob, abortJob } from './backend.js';
+import { backend, detectBackend, readRaw, removeJob, abortJob } from './backend.js';
+import { parseRaw } from './parse.js';
 import { allJobs, isFinished, onJobsChanged } from './jobs.js';
-import { isChatOpen, chatKeyString } from './apply.js';
-import { openFromDock, poll, stopJob } from './controller.js';
+import { chatKeyString } from './apply.js';
+import { appendKept, openFromDock, poll, stopJob } from './controller.js';
 import { isGenOverrideInstalled } from './capture.js';
 import { hasWaiter, stopPipeline } from './pipeline.js';
 import { EXT_NAME, PLUGIN_VERSION_BUNDLED, escapeHtml, plainPreview } from './utils.js';
-import { getMessageTimeStamp } from '../../../../RossAscends-mods.js';
 
 let getSettings = () => ({});
 let saveSettings = () => { };
@@ -75,6 +74,17 @@ export function initPanel({ settings, save }) {
             </select>
           </div>
 
+          <div class="bgr-row">
+            <span>AI가 아무 응답도 없으면 포기하기까지</span>
+            <select id="bgr-wait" class="text_pole">
+              <option value="3">3분</option>
+              <option value="5">5분</option>
+              <option value="10">10분</option>
+              <option value="20">20분</option>
+              <option value="40">40분</option>
+            </select>
+          </div>
+
           <div class="bgr-section-title">진행 중 / 대기 중인 답장</div>
           <div id="bgr-jobs" class="bgr-jobs"></div>
 
@@ -122,6 +132,13 @@ export function initPanel({ settings, save }) {
         render();
     });
 
+    const wait = root.querySelector('#bgr-wait');
+    wait.value = String(getSettings().waitMinutes || 10);
+    wait.addEventListener('change', () => {
+        getSettings().waitMinutes = Number(wait.value);
+        saveSettings();
+    });
+
     root.addEventListener('click', async (event) => {
         const copy = event.target.closest('.bgr-copy');
         if (copy) {
@@ -165,14 +182,14 @@ export function initPanel({ settings, save }) {
                 break;
             case 'copy':
                 try {
-                    await navigator.clipboard.writeText(job.local?.text ?? '');
+                    await navigator.clipboard.writeText(job.local?.text ?? parseRaw(job.meta, await readRaw(job), { partial: false }).text);
                     toastr.success('복사했어요');
                 } catch {
                     toastr.error('복사하지 못했어요');
                 }
                 break;
             case 'append':
-                await appendToCurrentChat(job);
+                await appendKept(job);
                 break;
         }
     });
@@ -180,32 +197,6 @@ export function initPanel({ settings, save }) {
     onJobsChanged(render);
     render();
     setInterval(render, 5000); // picks up scripts loaded later (e.g. the /gen override notice)
-}
-
-async function appendToCurrentChat(job) {
-    if (!isChatOpen(job.meta.chat)) {
-        toastr.info('먼저 이 답장의 채팅을 열어 주세요.');
-        await openFromDock(job.meta.chat);
-        return;
-    }
-    const text = job.local?.text ?? '';
-    const character = characters[this_chid];
-    const message = {
-        name: job.meta.speaker?.name ?? character?.name ?? '',
-        is_user: false,
-        is_system: false,
-        send_date: getMessageTimeStamp(),
-        mes: text,
-        extra: { api: job.meta.apiName, model: job.meta.model },
-        swipe_id: 0,
-        swipes: [text],
-        swipe_info: [{ send_date: getMessageTimeStamp(), extra: {} }],
-    };
-    chat.push(message);
-    addOneMessage(message);
-    await saveChatConditional();
-    await removeJob(job);
-    toastr.success('채팅 끝에 추가했어요');
 }
 
 function jobRow(job, inbox) {
@@ -217,9 +208,9 @@ function jobRow(job, inbox) {
     const preview = inbox ? plainPreview(job.local?.text, 120) : (job.preview || '');
     const buttons = [];
     buttons.push(`<button type="button" class="menu_button" data-act="open" data-id="${job.id}" title="채팅 열기"><i class="fa-solid fa-arrow-up-right-from-square"></i></button>`);
-    if (inbox) {
+    if (inbox || (isFinished(job) && job.status !== 'error')) {
         buttons.push(`<button type="button" class="menu_button" data-act="copy" data-id="${job.id}" title="텍스트 복사"><i class="fa-solid fa-copy"></i></button>`);
-        buttons.push(`<button type="button" class="menu_button" data-act="append" data-id="${job.id}" title="그 채팅 끝에 추가"><i class="fa-solid fa-plus"></i></button>`);
+        if (inbox) buttons.push(`<button type="button" class="menu_button" data-act="append" data-id="${job.id}" title="그 채팅 끝에 추가"><i class="fa-solid fa-plus"></i></button>`);
     } else if (!isFinished(job)) {
         buttons.push(`<button type="button" class="menu_button" data-act="stop" data-id="${job.id}" title="생성 중지 (받은 부분까지 넣어요)"><i class="fa-solid fa-stop"></i></button>`);
     }
@@ -243,19 +234,20 @@ function render() {
         const outdated = backend.plugin && backend.plugin.version !== PLUGIN_VERSION_BUNDLED;
         status.className = 'bgr-status bgr-ok';
         status.innerHTML = `<i class="fa-solid fa-circle-check"></i> 서버 플러그인 연결됨 (v${escapeHtml(backend.plugin?.version ?? '?')}) — 새로고침/창 닫기에도 답장이 이어져요.`
-            + (outdated ? `<div class="bgr-warn">확장에 들어있는 플러그인은 v${PLUGIN_VERSION_BUNDLED}이에요. 설치 스크립트를 다시 실행하고 재시작하면 업데이트돼요.</div>` : '')
+            + (outdated ? `<div class="bgr-warn">확장에 들어있는 플러그인은 v${PLUGIN_VERSION_BUNDLED}이에요. <b>업데이트해야 "계속 생성 중"으로 멈추는 문제가 서버에서도 고쳐져요.</b> 아래 설치 방법대로 다시 설치하고 SillyTavern을 재시작해 주세요.</div>` : '')
             + (backend.pluginError === 'loopback' ? '<div class="bgr-warn">플러그인이 SillyTavern에 내부 연결을 하지 못해 이 탭에서 대신 처리했어요. 콘솔 로그를 확인해 주세요.</div>' : '');
     } else if (backend.mode === 'local') {
         status.className = 'bgr-status bgr-local';
         status.innerHTML = backend.pluginError === 'protocol'
             ? '<i class="fa-solid fa-triangle-exclamation"></i> 서버 플러그인 버전이 맞지 않아요. 아래 설치 스크립트를 다시 실행하고 재시작해 주세요. 지금은 브라우저 모드로 동작해요.'
+            : backend.unsure ? '<i class="fa-solid fa-triangle-exclamation"></i> 서버 플러그인에 연결하지 못했어요. 연결되면 자동으로 바뀌어요. 지금은 브라우저 모드로 동작해요.'
             : '<i class="fa-solid fa-circle-info"></i> 브라우저 모드 — 채팅 이동과 동시 생성은 되지만, 새로고침하면 생성 중이던 답장은 받은 부분까지만 남아요. 서버 플러그인을 설치하면 해결돼요.';
     } else {
         status.className = 'bgr-status';
         status.textContent = '확인 중…';
     }
 
-    const jobs = allJobs().filter(job => !job.attached && !job.handledByST && !(job.delivered && !job.local?.detached));
+    const jobs = allJobs().filter(job => !job.attached && !job.handledByST && !job.confirming);
     const active = jobs.filter(job => !job.local?.unplaced);
     const inbox = jobs.filter(job => job.local?.unplaced);
     root.querySelector('#bgr-jobs').innerHTML = active.length

@@ -15,7 +15,13 @@ SillyTavern에서 **답장이 생성되는 동안에도 다른 채팅으로 이�
 
 ### 1. 확장
 
-이 폴더를 `SillyTavern/data/default-user/extensions/ST-Background-Reply` 에 넣고 SillyTavern 페이지를 새로고침합니다.
+SillyTavern의 확장 메뉴(블록 아이콘) → **확장 설치(Install extension)** 에 아래 주소를 붙여 넣습니다.
+
+```
+https://github.com/simp-maker/ST-Background-Reply
+```
+
+SillyTavern 1.19.0에서 만들고 테스트했습니다.
 확장 설정(블록 아이콘) → **백그라운드 답장** 에서 상태를 확인할 수 있습니다.
 
 확장만 있어도 채팅 이동·동시 생성·알림은 됩니다 (브라우저 모드). 이 모드에서는 새로고침하거나 탭을 닫으면, 생성 중이던 답장은 그때까지 받은 부분만 남습니다.
@@ -28,6 +34,8 @@ SillyTavern에서 **답장이 생성되는 동안에도 다른 채팅으로 이�
 |---|---|
 | Windows | 확장 폴더의 `install-plugin.bat` 더블클릭 |
 | Mac / Linux / Termux | SillyTavern 폴더에서 `node data/default-user/extensions/ST-Background-Reply/installer/install.mjs` |
+
+"모든 사용자용"으로 설치했다면 확장 폴더가 `public/scripts/extensions/third-party/ST-Background-Reply` 에 있습니다. 확장 설정의 **서버 플러그인 설치 / 재설치 방법**을 펼치면 내 설치 위치에 맞는 경로를 복사할 수 있습니다.
 
 실행한 뒤 **SillyTavern을 재시작**하세요 (서버 창을 닫고 다시 실행). 확장 설정에 "서버 플러그인 연결됨"이 보이면 성공입니다.
 
@@ -100,7 +108,17 @@ SillyTavern에서 **답장이 생성되는 동안에도 다른 채팅으로 이�
   - 응답 해석: `getStreamingReply`, `extractMessageFromData`
   - 후처리: `cleanUpMessage`
 
-## 지원 범위와 한계 (v1.2.0)
+## 1.3.0에서 고친 것
+
+- **채팅이 다 열리기 전에 답장이 붙던 문제**: 메시지가 전부 불러와진 뒤에만 답장을 넣습니다. 전에는 답장이 #0에 들어가거나 사라졌습니다.
+- **받은 답장이 사라지던 문제**: 채팅 파일이 저장된 것을 확인한 뒤에만 서버의 원본을 지웁니다. 저장이 실패하면 다시 넣습니다.
+- **계속 "생성 중"으로 남던 문제**: 연결이 조용히 끊긴 요청에 시간 제한을 두었습니다. AI가 아무 응답도 없으면 10분(설정에서 변경), 답장이 오다가 멈추면 3분 뒤에 중단하고 이유를 알려 줍니다.
+- **플러그인이 있는데도 브라우저 모드로 떨어지던 문제**: 접속할 때 확인이 한 번 실패해도 계속 다시 확인합니다.
+- **다른 기기에 열어 둔 탭**: 옛 상태의 탭이 답장을 가로채지 않습니다. 채팅을 새로 불러온 뒤에 넣습니다.
+- **폰 화면이 꺼지거나 망이 바뀐 경우**: 끊긴 연결을 알아채고 서버에서 이어 받습니다.
+- **자리를 못 찾은 답장**: 알림을 누르면 채팅 맨 끝에 추가됩니다.
+
+## 지원 범위와 한계 (v1.3.0)
 
 - **지원 API**: Chat Completion (OpenAI, Claude, Gemini, OpenRouter, 커스텀 등)과 Text Completion (ooba, KoboldCpp, llama.cpp 등).
   - KoboldAI Classic, NovelAI, Horde는 대상이 아니라서 평소처럼 동작합니다 (생성 중 이동 불가).
@@ -117,7 +135,7 @@ SillyTavern에서 **답장이 생성되는 동안에도 다른 채팅으로 이�
 
 ## 데이터 위치
 
-- 서버 플러그인: `SillyTavern/data/<사용자>/bg-reply-jobs/` (답장이 채팅에 들어가면 바로 지우고, 남은 것도 7일 뒤 자동 삭제)
+- 서버 플러그인: `SillyTavern/data/<사용자>/bg-reply-jobs/` (답장이 채팅에 들어가면 바로 지우고, 남은 것도 30일 뒤 자동 삭제)
 - 브라우저 모드: 브라우저 IndexedDB `ST_BgReply`
 
 ## 보안 메모
@@ -127,3 +145,7 @@ SillyTavern에서 **답장이 생성되는 동안에도 다른 채팅으로 이�
   - `/api/backends/text-completions/generate`
 - 요청을 보낸 사람의 로그인 쿠키, CSRF 토큰, 기본 인증 헤더를 그대로 붙이므로, 권한은 평소 요청과 같습니다.
 - 작업 데이터는 사용자별 폴더에 저장됩니다.
+
+## 라이선스
+
+[AGPL-3.0](LICENSE)

@@ -23,9 +23,9 @@ import {
     getThumbnailUrl,
 } from '../../../../../script.js';
 import { startJob, readRaw, abortJob, removeJob, patchJob } from './backend.js';
-import { emitChange, forgetJob, getJob, isFinished } from './jobs.js';
+import { emitChange, forgetJob, isFinished } from './jobs.js';
 import { parseRaw } from './parse.js';
-import { isChatOpen } from './apply.js';
+import { isChatReady } from './chatstate.js';
 import { flushEphemeralStoppingStrings } from '../../../../power-user.js';
 import { releaseRun } from './scriptrun.js';
 import { TAB_ID, abortError, escapeHtml, log, warn } from './utils.js';
@@ -127,7 +127,7 @@ export async function startPipeline(job, path, init, gen = {}) {
             job.status = 'error';
             job.error = message;
             if (status) job.httpStatus = status;
-            job.finishedAt = Date.now();
+            job.finishedAt = job.finishedSeenAt = Date.now();
             emitChange();
             hooks.onSettled(job);
         };
@@ -262,7 +262,8 @@ export async function tryDeliver(job, { applyBusy = () => false } = {}) {
     const waiter = waiters.get(job.id);
     if (!waiter || waiter.busy) return false;
     if (!pipelineReady(job)) return false;
-    if (!isChatOpen(job.meta.chat)) return false;
+    // The rest of the script writes into the chat: it must be loaded completely (not only selected).
+    if (!isChatReady(job.meta.chat)) return false;
     if (job.suspended && (isGenerating() || applyBusy())) return false;
 
     waiter.busy = true;
@@ -276,7 +277,7 @@ export async function tryDeliver(job, { applyBusy = () => false } = {}) {
             return false;
         }
     }
-    if (!isChatOpen(job.meta.chat) || (job.suspended && isGenerating())) {
+    if (!isChatReady(job.meta.chat) || (job.suspended && isGenerating())) {
         waiter.busy = false;
         return false;
     }
@@ -394,6 +395,12 @@ export async function liveText(job) {
     return job.meta.stream ? parseRaw(job.meta, raw, { partial: true }).text : '';
 }
 
-export function forgetWaiterIfGone(job) {
-    if (!getJob(job.id)) waiters.delete(job.id);
+/** The job disappeared from the server (removed in another tab): don't leave the script waiting. */
+export function dropWaiter(job) {
+    const waiter = waiters.get(job.id);
+    if (!waiter) return;
+    waiters.delete(job.id);
+    if (attached === job) attached = null;
+    removeCard(job);
+    waiter.reject(abortError());
 }

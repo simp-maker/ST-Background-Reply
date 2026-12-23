@@ -9,11 +9,11 @@ import {
     openCharacterChat,
 } from '../../../../../script.js';
 import { selected_group, groups, openGroupById, openGroupChat } from '../../../../group-chats.js';
-import * as script from '../../../../../script.js';
+import { getRequestHeaders } from '../../../../../script.js';
 import { getActiveJob, isSaveExpected, saveState, settleActive } from './capture.js';
-import { isChatOpen } from './apply.js';
+import { isChatOpen, isChatReady, isChatSavingNow } from './chatstate.js';
 import { getAttachedPipeline, suspendAttached } from './pipeline.js';
-import { delay, waitFor, log } from './utils.js';
+import { delay, fetchTimeout, waitFor, log } from './utils.js';
 
 // Things that switch (or close / replace) the current chat.
 const SWITCH_SELECTOR = [
@@ -39,10 +39,6 @@ export function initNav({ settings, applyBusy, applyIdle }) {
     isApplyBusy = applyBusy;
     waitApplyIdle = applyIdle;
     document.addEventListener('click', onClickCapture, true);
-}
-
-function isChatSavingNow() {
-    try { return !!script.isChatSaving; } catch { return false; }
 }
 
 /**
@@ -125,6 +121,22 @@ async function onClickCapture(event) {
     }
 }
 
+/** ST creates an empty chat when asked to open a file that does not exist, so look first. */
+async function chatFileExists(avatar, chatId) {
+    try {
+        const response = await fetchTimeout('/api/characters/chats', {
+            method: 'POST',
+            headers: getRequestHeaders(),
+            body: JSON.stringify({ avatar_url: avatar, simple: true }),
+        });
+        const list = await response.json();
+        if (!Array.isArray(list)) return true; // can't tell
+        return list.some(item => String(item.file_name).replace(/\.jsonl$/, '') === String(chatId));
+    } catch {
+        return true;
+    }
+}
+
 /**
  * Opens the chat a job belongs to.
  * @param {{kind:string, avatar?:string, groupId?:string, chatId:string}} key
@@ -145,6 +157,8 @@ export async function openChat(key) {
         }
     }
     await waitApplyIdle();
+    // ST refuses to switch while it is saving
+    await waitFor(() => !isSaveExpected() && !isChatSavingNow(), 15000);
 
     try {
         if (key.kind === 'group') {
@@ -167,6 +181,10 @@ export async function openChat(key) {
                 toastr.warning('캐릭터를 찾을 수 없어요. 삭제되었을 수 있어요.', '백그라운드 답장');
                 return false;
             }
+            if (String(characters[index].chat) !== String(key.chatId) && !(await chatFileExists(key.avatar, key.chatId))) {
+                toastr.warning('이 답장의 채팅 파일을 찾을 수 없어요. 이름이 바뀌었거나 삭제된 것 같아요. 답장은 확장 설정 → 백그라운드 답장에서 볼 수 있어요.', '백그라운드 답장', { timeOut: 10000 });
+                return false;
+            }
             if (selected_group || String(this_chid) !== String(index)) {
                 await selectCharacterById(index, { switchMenu: false });
             }
@@ -178,5 +196,5 @@ export async function openChat(key) {
         console.error('[BgReply] could not open chat', error);
         return false;
     }
-    return isChatOpen(key);
+    return await waitFor(() => isChatReady(key), 15000);
 }
