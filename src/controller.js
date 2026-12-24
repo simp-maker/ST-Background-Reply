@@ -5,7 +5,7 @@ import { chat, isGenerating, reloadCurrentChat } from '../../../../../script.js'
 import { eventSource, event_types } from '../../../../events.js';
 import {
     backend, setBackendHooks, refreshFromServer, refreshStoredJobs, recheckBackend, firstByteLimit,
-    readRaw, patchJob, claimJob, abortJob, removeJob,
+    readRaw, patchJob, claimJob, abortJob, removeJob, retryJob,
 } from './backend.js';
 import { allJobs, applyRename, emitChange, getJob, isBuried, isFinished, onJobsChanged } from './jobs.js';
 import { parseRaw } from './parse.js';
@@ -293,6 +293,7 @@ export function route(job) {
             removeJob(job);
             return;
         }
+        if (retryInterrupted(job)) return;
         if (job.local?.unplaced) {
             // look again whenever the chat is loaded anew (only for replies kept by this version)
             if (job.local.unplaced !== 2 || !isChatReady(job.meta.chat) || job.triedSerial === loadSerial()) return;
@@ -317,9 +318,42 @@ export function route(job) {
     if (isDetachedForUs(job) && open) scheduleLive(job);
 }
 
+const RETRY_WITHIN = 12 * 60 * 60 * 1000;
+
+/**
+ * A server restart cut this reply off: have it requested again instead of settling for half of it.
+ * @returns {boolean} true if that is happening (the job is running again soon)
+ */
+function retryInterrupted(job) {
+    if (job.retrying) return true;
+    if (job.status !== 'interrupted' || !job.canRetry || getSettings().autoRetry === false) return false;
+    if (job.local?.dropped || job.local?.dismissed || job.local?.unplaced || job.local?.stoppedByUser || job.stopRequested) return false;
+    if ((job.retryFailures || 0) >= 3 || Date.now() + backend.clockOffset - job.createdAt > RETRY_WITHIN) return false;
+    askAgain(job);
+    return true;
+}
+
+/** @returns {Promise<boolean>} */
+export async function askAgain(job) {
+    if (job.retrying) return false;
+    job.retrying = true;
+    const ok = await retryJob(job);
+    job.retrying = false;
+    if (ok) {
+        log('requested again after a server restart', job.id);
+        toastr.info('실리태번 서버가 재시작돼서 답장이 끊겼어요. 처음부터 다시 받고 있어요.', `${escapeHtml(speakerName(job))}의 답장`, { timeOut: 6000 });
+    } else {
+        job.retryFailures = (job.retryFailures || 0) + 1;
+    }
+    emitChange();
+    poll();
+    return ok;
+}
+
 function routePipeline(job) {
     if (!getJob(job.id) || job.handledByST || job.handling) return;
     const open = isChatOpen(job.meta.chat);
+    if (retryInterrupted(job)) return;
     if (hasWaiter(job)) {
         if (pipelineReady(job)) {
             if (open && !isChatReady(job.meta.chat)) return; // still loading

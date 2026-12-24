@@ -102,8 +102,13 @@ export function upsertFromInfo(info) {
         return job;
     }
     let changed = false;
+    if ((info.rev ?? 0) > (job.rev ?? 0)) {
+        startOver(job, info.rev);
+        job.status = info.status ?? job.status;
+        changed = true;
+    }
     if ((info.bytes ?? 0) > (job.bytes ?? 0)) job.progressAt = Date.now();
-    for (const key of ['status', 'httpStatus', 'error', 'bytes', 'delivered', 'clientOpen', 'finishedAt', 'updatedAt']) {
+    for (const key of ['status', 'httpStatus', 'error', 'bytes', 'delivered', 'clientOpen', 'finishedAt', 'updatedAt', 'canRetry', 'attempts']) {
         if (info[key] !== undefined && job[key] !== info[key]) {
             // never move a job back from finished to running
             if (key === 'status' && isFinished(job) && !FINISHED.has(info.status)) continue;
@@ -119,6 +124,24 @@ export function upsertFromInfo(info) {
     if (isFinished(job)) job.finishedSeenAt ??= Date.now();
     if (changed) emitChange();
     return job;
+}
+
+/** The server replaced the text (it asked the AI again): forget what was read of the old one. */
+export function startOver(job, rev) {
+    job.rev = rev;
+    job.bytes = 0;
+    job.rawText = '';
+    job.rawBytes = 0;
+    job.decoder = null;
+    job.pipeRaw = undefined;
+    job.pipeDone = false;
+    job.finishedAt = null;
+    job.finishedSeenAt = null;
+    job.notified = false;
+    job.previewTries = 0;
+    job.preview = '';
+    job.empty = false;
+    job.progressAt = Date.now();
 }
 
 /** The chat file or character was renamed while the reply was on its way (local.rename wins over meta). */

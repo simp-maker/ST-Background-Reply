@@ -8,7 +8,7 @@ import {
 import { parseRaw } from './parse.js';
 import { allJobs, isFinished, onJobsChanged } from './jobs.js';
 import { chatKeyString } from './apply.js';
-import { appendKept, openFromDock, poll, stopJob } from './controller.js';
+import { appendKept, askAgain, errorMessage, openFromDock, poll, stopJob } from './controller.js';
 import { isGenOverrideInstalled } from './capture.js';
 import { hasWaiter, stopPipeline } from './pipeline.js';
 import { EXT_NAME, PLUGIN_VERSION_BUNDLED, escapeHtml, plainPreview } from './utils.js';
@@ -66,6 +66,7 @@ export function initPanel({ settings, save }) {
           <label class="checkbox_label"><input type="checkbox" data-key="genBackground"> <span>/gen 명령도 백그라운드로 (스트리밍이 켜져 있으면 실시간 미리보기)</span></label>
           <label class="checkbox_label bgr-sub-option"><input type="checkbox" data-key="genFreeInput"> <span>/gen 생성 중에도 메시지·다른 명령 보내기 (결과는 다른 생성이 끝난 뒤 이어서 처리. <code>/gen lock=on</code>이면 예전처럼 잠금)</span></label>
           <div class="bgr-warn bgr-override-note" id="bgr-override-note" hidden>'/gen 스트리밍' 스크립트(JS-Slash-Runner)가 켜져 있어요. 그 스크립트를 거친 /gen은 생성 중 이동할 수 없어요. 이 확장이 /gen 실시간 미리보기와 백그라운드 처리를 대신하니 그 스크립트는 꺼 주세요.</div>
+          <label class="checkbox_label"><input type="checkbox" data-key="autoRetry"> <span>서버가 재시작돼서 끊긴 답장은 처음부터 다시 받기 (AI에 요청을 한 번 더 보내요)</span></label>
           <label class="checkbox_label"><input type="checkbox" data-key="livePreview"> <span>돌아왔을 때 생성 중인 답장 실시간 표시</span></label>
           <label class="checkbox_label"><input type="checkbox" data-key="showRunning"> <span>생성 중인 채팅도 알림 아이콘으로 표시</span></label>
           <label class="checkbox_label"><input type="checkbox" data-key="sound"> <span>답장 도착 알림음</span></label>
@@ -260,6 +261,9 @@ export function initPanel({ settings, save }) {
                     toastr.error('복사하지 못했어요');
                 }
                 break;
+            case 'retry':
+                if (!(await askAgain(job))) toastr.error('다시 요청하지 못했어요. 잠시 뒤에 다시 눌러 주세요.', '백그라운드 답장');
+                break;
             case 'append':
                 await appendKept(job);
                 break;
@@ -278,7 +282,11 @@ function jobRow(job, inbox) {
     const status = inbox ? (job.local?.pipelineOrphan ? '/gen 결과' : '자리 없음') : (STATUS_TEXT[job.status] ?? job.status);
     const time = new Date(job.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     const preview = inbox ? plainPreview(job.local?.text, 120) : (job.preview || '');
+    const reason = !inbox && ['interrupted', 'error'].includes(job.status) ? errorMessage(job) : '';
     const buttons = [];
+    if (job.canRetry && job.status === 'interrupted') {
+        buttons.push(`<button type="button" class="menu_button" data-act="retry" data-id="${job.id}" title="처음부터 다시 받기"><i class="fa-solid fa-rotate-right"></i></button>`);
+    }
     buttons.push(`<button type="button" class="menu_button" data-act="open" data-id="${job.id}" title="채팅 열기"><i class="fa-solid fa-arrow-up-right-from-square"></i></button>`);
     if (inbox || (isFinished(job) && job.status !== 'error')) {
         buttons.push(`<button type="button" class="menu_button" data-act="copy" data-id="${job.id}" title="텍스트 복사"><i class="fa-solid fa-copy"></i></button>`);
@@ -291,6 +299,7 @@ function jobRow(job, inbox) {
       <div class="bgr-job bgr-st-${escapeHtml(job.status)}">
         <div class="bgr-job-main">
           <div class="bgr-job-line"><b>${escapeHtml(name)}</b><span class="bgr-chip">${escapeHtml(status)}</span><small>${escapeHtml(time)}</small></div>
+          ${reason ? `<div class="bgr-job-reason">${escapeHtml(reason)}</div>` : ''}
           ${preview ? `<div class="bgr-job-preview">${escapeHtml(preview)}</div>` : ''}
         </div>
         <div class="bgr-job-buttons">${buttons.join('')}</div>

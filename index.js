@@ -26,6 +26,7 @@ const DEFAULTS = Object.freeze({
     browserNotify: false,
     position: 'right',
     showDock: true,
+    autoRetry: true, // ask the AI again when a server restart cut off a reply
     waitMinutes: 10, // give up on a request the AI never answers
 });
 
@@ -43,7 +44,7 @@ let resolveReady;
 const ready = new Promise(resolve => { resolveReady = resolve; });
 initChatState();
 initPersona();
-initBackend({ waitMinutes: () => settings().waitMinutes });
+initBackend({ waitMinutes: () => settings().waitMinutes, autoRetry: () => settings().autoRetry !== false });
 initCapture({ settings, ready, released: (job) => onReleased(job) });
 initPipeline({ freeInput: () => settings().genFreeInput !== false });
 try {

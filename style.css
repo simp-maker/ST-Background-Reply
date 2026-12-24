@@ -354,6 +354,11 @@
     flex-wrap: wrap;
 }
 
+.bgr-settings .bgr-job-reason {
+    font-size: 0.85em;
+    opacity: 0.85;
+}
+
 .bgr-settings .bgr-job-preview {
     font-size: 0.85em;
     opacity: 0.75;

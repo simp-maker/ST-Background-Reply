@@ -217,7 +217,7 @@ function consumed(job, inChat) {
         while (saveState.okSeq <= seq && Date.now() < until) await delay(150);
         let saved = saveState.okSeq > seq;
         if (!saved && isChatOpen(job.meta.chat)) saved = await saveVerified(job.meta.chat, 20000);
-        if (saved && backend.mode === 'plugin' && (await finalStatus(job)) === 'error') {
+        if (saved && backend.mode === 'plugin' && ['error', 'interrupted'].includes(await finalStatus(job))) {
             toastr.warning('AI 서버와의 연결이 끊겨서 답장 일부만 받았을 수 있어요.', `${job.meta.speaker?.name ?? ''}의 답장`, { timeOut: 8000 });
         }
         job.confirming = false;

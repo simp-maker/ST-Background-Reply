@@ -7,7 +7,7 @@ import {
     PLUGIN_BASE, PLUGIN_PROTOCOL, TAB_ID, baseFetch, delay, fetchTimeout, log, warn, abortError,
 } from './utils.js';
 import {
-    allJobs, buryJob, emitChange, forgetJob, getJob, isBuried, isFinished, shouldResendRemoval, upsertFromInfo,
+    allJobs, buryJob, emitChange, forgetJob, getJob, isBuried, isFinished, shouldResendRemoval, startOver, upsertFromInfo,
 } from './jobs.js';
 import { storeAll, storeDelete, storePut } from './store.js';
 
@@ -33,12 +33,15 @@ const POLL_TIMEOUTS = [2500, 2500, 3000, 5000, 9000, 15000];
 let lastProbe = 0;
 /** How long a request may wait for the first data (set from the settings). */
 let waitMinutes = () => 10;
+/** Ask the AI again when a server restart cut off a reply (setting). */
+let autoRetry = () => true;
 const IDLE_MS = 3 * 60 * 1000;
 // same as in the plugin: last event of a stream, or an error event
 const STREAM_END = /data: ?\[DONE\]|"type": ?"message_stop"|^event: ?error|data: ?\{ ?"(error|type": ?"error)"/m;
 
 export function initBackend(options) {
     waitMinutes = options.waitMinutes;
+    autoRetry = options.autoRetry;
 }
 
 export function firstByteLimit() {
@@ -153,7 +156,9 @@ export async function startJob(job, url, init) {
     if (backend.mode === 'local' && backend.unsure) await recheckBackend(true);
     job.meta.waitMinutes = Math.round(firstByteLimit() / 60000);
     job.progressAt = Date.now();
-    if (backend.mode === 'plugin') {
+    // No clear answer from the plugin (busy server): try it anyway. If it is not installed the request
+    // comes back as 404 and runs in this tab; the other way round a reload would lose the reply.
+    if (backend.mode === 'plugin' || backend.unsure) {
         job.via = 'plugin';
         return await pluginStart(job, url, init);
     }
@@ -188,12 +193,20 @@ async function pluginStart(job, url, init) {
         if (response.status === 404) {
             backend.mode = 'local';
             backend.plugin = null;
+            backend.unsure = false;
             emitChange();
             job.via = 'local';
             return await localStart(job, url, init);
         }
         forgetJob(job.id);
         return await baseFetch(url, init);
+    }
+
+    if (backend.mode !== 'plugin') {
+        backend.mode = 'plugin';
+        backend.unsure = false;
+        probePlugin(8000).then(emitChange); // its version, for the settings panel
+        emitChange();
     }
 
     if (response.status === 502 && response.headers.get('x-bgr-error') === 'loopback') {
@@ -259,7 +272,7 @@ async function startRequest(job, url, init, stSignal) {
     } catch (error) {
         if (stSignal?.aborted) throw error;
         log('connection lost while waiting for the reply, asking the server', job.id, lost ? '(stalled)' : error?.message);
-        const rejoined = await rejoin(job, stSignal, 10);
+        const rejoined = await rejoin(job, stSignal, 40);
         if (stSignal?.aborted) throw abortError();
         if (rejoined) return rejoined;
         throw error;
@@ -296,6 +309,11 @@ async function rejoin(job, stSignal, attempts) {
             if (probe.status === 404) return null; // never got there
             if (!probe.ok) continue;
             const status = probe.headers.get('x-bgr-status');
+            // SillyTavern has nothing of this reply yet, so it can simply be requested again.
+            if (status === 'interrupted' && autoRetry() && await retryJob(job)) {
+                i = 0;
+                continue;
+            }
             const http = Number(probe.headers.get('x-bgr-http')) || (Number(probe.headers.get('x-bgr-bytes')) > 0 ? 200 : 0);
             if (status === 'running' && !http) {
                 i = 0; // still waiting for the AI: keep looking (the server gives up after its time limit)
@@ -320,6 +338,7 @@ async function rejoin(job, stSignal, attempts) {
  */
 function resumableBody(job, body, stSignal) {
     let reader = body.getReader();
+    const rev = job.rev || 0;
     let offset = 0;
     let attempts = 0;
     let lastRead = Date.now();
@@ -385,6 +404,14 @@ function resumableBody(job, body, stSignal) {
                     try {
                         const resumed = await followRaw(job, offset, stSignal);
                         if (!resumed.ok || !resumed.body) throw new Error(`resume failed: ${resumed.status}`);
+                        if (resumed.headers.get('x-bgr-status') === 'interrupted' || Number(resumed.headers.get('x-bgr-rev') || 0) !== rev) {
+                            // The server was restarted: the rest will not come, and a new request starts from
+                            // the beginning. End it as an error, so the partial text is not taken for complete.
+                            resumed.body.cancel().catch(() => { });
+                            job.stFailed = true;
+                            controller.error(new Error('The server was restarted while the reply was being generated.'));
+                            return;
+                        }
                         reader = resumed.body.getReader();
                         lastRead = Date.now();
                         log('stream resumed', job.id, 'from byte', offset);
@@ -761,11 +788,15 @@ export function readRaw(job) {
 }
 
 async function readRawNow(job) {
-    const response = await fetchTimeout(`${PLUGIN_BASE}/raw/${job.id}?from=${job.rawBytes}`, {
+    const from = job.rawBytes;
+    const response = await fetchTimeout(`${PLUGIN_BASE}/raw/${job.id}?from=${from}`, {
         headers: getRequestHeaders(),
         cache: 'no-cache',
     }, 45000);
     if (!response.ok) throw new Error(`raw ${response.status}`);
+    const rev = Number(response.headers.get('x-bgr-rev') || 0);
+    if (rev > (job.rev || 0)) startOver(job, rev);
+    if (rev !== (job.rev || 0) || job.rawBytes !== from) return await readRawNow(job); // the text was replaced meanwhile
     const buffer = await response.arrayBuffer();
     job.decoder ??= new TextDecoder();
     if (buffer.byteLength) {
@@ -818,6 +849,22 @@ export async function abortJob(job) {
         } catch { /* ignore */ }
     } else {
         try { job.ctrl?.abort(); } catch { /* ignore */ }
+    }
+}
+
+/**
+ * Lets the server send a request again that its restart cut off. The reply starts from the beginning.
+ * @returns {Promise<boolean>} it is running (again)
+ */
+export async function retryJob(job) {
+    try {
+        const response = await fetchTimeout(`${PLUGIN_BASE}/retry/${job.id}`, { method: 'POST', headers: getRequestHeaders(), body: '{}' }, 10000);
+        if (!response.ok && response.status !== 409) return false;
+        const info = await response.json(); // (409: another tab was faster, or it can't be repeated)
+        upsertFromInfo(info);
+        return info.status === 'running';
+    } catch {
+        return false;
     }
 }
 
